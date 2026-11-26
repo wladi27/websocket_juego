@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <title>La Vieja Multijugador - Salas</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #0d1117; color: #e6edf3; max-width: 600px; margin: 2rem auto; padding: 0 1rem; text-align: center; }
+    .card { background: #161b22; border: 1px solid #30363d; border-radius: 10px; padding: 1.5rem; margin-top: 1rem; }
+    input, button { padding: 0.65rem 1rem; border-radius: 6px; border: 1px solid #30363d; background: #0d1117; color: #fff; font-size: 1rem; }
+    button { background: #238636; border: none; cursor: pointer; font-weight: bold; }
+    button:hover { background: #2ea043; }
+    button.secondary { background: #1f6feb; }
+    button.danger { background: #da3633; }
+    .room-item { display: flex; justify-content: space-between; align-items: center; background: #0d1117; padding: 0.75rem 1rem; border-radius: 6px; margin-top: 0.5rem; border: 1px solid #30363d; }
+    
+    /* Tablero 3x3 */
+    .board { display: grid; grid-template-columns: repeat(3, 100px); gap: 8px; justify-content: center; margin: 1.5rem auto; }
+    .cell { width: 100px; height: 100px; background: #0d1117; border: 2px solid #30363d; border-radius: 10px; font-size: 3rem; font-weight: bold; display: flex; align-items: center; justify-content: center; cursor: pointer; user-select: none; transition: 0.15s; }
+    .cell:hover { border-color: #58a6ff; }
+    .cell.X { color: #ff7b72; }
+    .cell.O { color: #79c0ff; }
+    .cell.win { background: #1f3a29; border-color: #2ea043; transform: scale(1.05); }
+    .status-banner { font-size: 1.2rem; font-weight: bold; padding: 0.75rem; border-radius: 8px; background: #21262d; margin-top: 1rem; }
+  </style>
+</head>
+<body>
+
+  <!-- VISTA 1: LOGIN -->
+  <div id="view-login" class="card">
+    <h2>❌⭕ La Vieja Online</h2>
+    <p>Ingresa tu alias para entrar al Lobby</p>
+    <input id="username" placeholder="Ej: Wladimir" />
+    <button onclick="login()">Entrar</button>
+  </div>
+
+  <!-- VISTA 2: LOBBY DE SALAS -->
+  <div id="view-lobby" class="card" style="display:none;">
+    <div style="display:flex; justify-content:space-between; align-items:center;">
+      <span>Jugador: <strong id="lbl-user"></strong></span>
+      <span id="lbl-stats" style="font-size:0.85rem; color:#8b949e;"></span>
+    </div>
+    <hr style="border-color:#30363d; margin: 1rem 0;">
+
+    <div style="display:flex; gap:0.5rem; justify-content:center; margin-bottom:1.5rem;">
+      <button onclick="crearSala()">+ Crear Nueva Sala</button>
+      <input id="input-code" placeholder="Código (ej: A4F1)" style="width:140px; text-transform:uppercase;" />
+      <button class="secondary" onclick="unirseSala()">Unirse</button>
+    </div>
+
+    <p id="lobby-error" style="color:#f85149; min-height:20px;"></p>
+
+    <h3 style="text-align:left; margin-bottom:0.5rem;">Salas Abiertas (Esperando Rival)</h3>
+    <div id="rooms-list"><small style="color:#8b949e;">No hay salas abiertas...</small></div>
+  </div>
+
+  <!-- VISTA 3: SALA DE JUEGO -->
+  <div id="view-game" class="card" style="display:none;">
+    <div style="display:flex; justify-content:space-between; align-items:center;">
+      <span>Sala: <strong id="lbl-room" style="color:#58a6ff; font-size:1.2rem;"></strong></span>
+      <span>Eres: <strong id="lbl-symbol" style="font-size:1.2rem;"></strong></span>
+      <button class="danger" onclick="salirSala()">Salir</button>
+    </div>
+
+    <div id="players-bar" style="margin-top:1rem; font-size:0.95rem; color:#8b949e;"></div>
+    <div id="status-banner" class="status-banner">Esperando oponente...</div>
+
+    <div class="board" id="board"></div>
+
+    <button id="btn-rematch" style="display:none; width:100%;" onclick="pedirRevancha()">🔄 Jugar Revancha</button>
+  </div>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script>
+    let socket;
+    let mySymbol = null;
+    let currentRoom = null;
+
+    function showView(viewId) {
+      ['view-login', 'view-lobby', 'view-game'].forEach(id => {
+        document.getElementById(id).style.display = id === viewId ? 'block' : 'none';
+      });
+    }
+
+    async function login() {
+      const username = document.getElementById('username').value.trim();
+      if (!username) return;
+
+      const res = await fetch('/api/auth', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username })
+      });
+      const { token, stats } = await res.json();
+
+      document.getElementById('lbl-user').innerText = stats.username;
+      document.getElementById('lbl-stats').innerText = `G: ${stats.wins} | P: ${stats.losses} | E: ${stats.draws}`;
+      showView('view-lobby');
+
+      conectarSocket(token);
+    }
+
+    function conectarSocket(token) {
+      socket = io({ auth: { token } });
+
+      // Actualizar lista de salas disponibles en el Lobby
+      socket.on('lobby:rooms', (rooms) => {
+        const list = document.getElementById('rooms-list');
+        if (rooms.length === 0) {
+          list.innerHTML = '<small style="color:#8b949e;">No hay salas abiertas. ¡Crea una!</small>';
+          return;
+        }
+        list.innerHTML = rooms.map(r => `
+          <div class="room-item">
+            <span>Sala <strong>#${r.roomCode}</strong> — Creada por <strong>${r.playerX}</strong></span>
+            <button class="secondary" onclick="unirseSala('${r.roomCode}')">Entrar</button>
+          </div>
+        `).join('');
+      });
+
+      socket.on('room:error', (msg) => {
+        const err = document.getElementById('lobby-error');
+        err.innerText = msg;
+        setTimeout(() => err.innerText = '', 3000);
+      });
+
+      // Entrar exitosamente a una sala
+      socket.on('room:joined', ({ match, symbol }) => {
+        currentRoom = match.roomCode;
+        mySymbol = symbol;
+        document.getElementById('lbl-room').innerText = `#${match.roomCode}`;
+        document.getElementById('lbl-symbol').innerText = symbol;
+        showView('view-game');
+        renderMatch(match);
+      });
+
+      socket.on('room:symbolChanged', (newSymbol) => {
+        mySymbol = newSymbol;
+        document.getElementById('lbl-symbol').innerText = newSymbol;
+      });
+
+      // Actualizar tablero y estado de partida
+      socket.on('game:state', (match) => {
+        renderMatch(match);
+      });
+
+      socket.on('room:abandoned', (msg) => {
+        document.getElementById('status-banner').innerText = `⚠️ ${msg}`;
+        document.getElementById('btn-rematch').style.display = 'none';
+      });
+    }
+
+    function crearSala() {
+      socket.emit('room:create');
+    }
+
+    function unirseSala(codeParam) {
+      const code = codeParam || document.getElementById('input-code').value;
+      if (code) socket.emit('room:join', code);
+    }
+
+    function salirSala() {
+      socket.emit('room:leave', currentRoom);
+      currentRoom = null;
+      mySymbol = null;
+      showView('view-lobby');
+    }
+
+    function pedirRevancha() {
+      socket.emit('game:rematch', currentRoom);
+    }
+
+    function renderMatch(match) {
+      document.getElementById('players-bar').innerText = 
+        `❌ ${match.playerX}   VS   ⭕ ${match.playerO || 'Esperando...'}`;
+
+      const banner = document.getElementById('status-banner');
+      const btnRematch = document.getElementById('btn-rematch');
+      btnRematch.style.display = 'none';
+
+      if (match.status === 'WAITING') {
+        banner.innerText = `Comparte el código #${match.roomCode} con tu rival...`;
+      } else if (match.status === 'PLAYING') {
+        banner.innerText = match.turn === mySymbol ? '🟢 ¡Es tu turno!' : `⏳ Turno de ${match.turn}...`;
+      } else if (match.status === 'FINISHED') {
+        btnRematch.style.display = 'block';
+        if (match.winner === 'DRAW') {
+          banner.innerText = '🤝 ¡Empate!';
+        } else if (match.winner === mySymbol) {
+          banner.innerText = '🏆 ¡Ganaste la partida!';
+        } else {
+          banner.innerText = '💀 Has perdido.';
+        }
+      }
+
+      // Dibujar celdas
+      const boardEl = document.getElementById('board');
+      boardEl.innerHTML = '';
+      match.board.forEach((val, idx) => {
+        const cell = document.createElement('div');
+        const isWinCell = match.winningLine?.includes(idx);
+        cell.className = `cell ${val || ''} ${isWinCell ? 'win' : ''}`;
+        cell.innerText = val || '';
+        cell.onclick = () => {
+          if (match.status === 'PLAYING' && match.turn === mySymbol && !val) {
+            socket.emit('game:move', { roomCode: currentRoom, index: idx });
+          }
+        };
+        boardEl.appendChild(cell);
+      });
+    }
+  </script>
+</body>
+</html>
